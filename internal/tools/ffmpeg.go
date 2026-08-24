@@ -10,12 +10,18 @@ import (
 )
 
 // EncodeSpec selects the video encoder and quality for re-encode operations.
-// M5 (compression levels) and M6 (GPU encoders) extend this table; the M4
-// default is visually-lossless software x264.
 type EncodeSpec struct {
-	Codec string   // ffmpeg encoder name, e.g. "libx264"
+	Codec string   // ffmpeg encoder name, e.g. "libx264" or "h264_nvenc"
 	Args  []string // encoder-specific quality args
+	// GlobalArgs go before the inputs (e.g. -vaapi_device for VAAPI).
+	GlobalArgs []string
+	// FilterSuffix is appended to the video filter chain (VAAPI's
+	// format=nv12,hwupload); empty for encoders that accept system frames.
+	FilterSuffix string
 }
+
+// IsHardware reports whether this spec uses a GPU encoder.
+func (e EncodeSpec) IsHardware() bool { return e.Codec != "libx264" && e.Codec != "libx265" }
 
 // DefaultEncode is the archival-quality CPU recipe.
 func DefaultEncode() EncodeSpec {
@@ -65,7 +71,13 @@ func ConcatReencode(ctx context.Context, ffmpegPath string, inputs []string, out
 		fmt.Fprintf(&fc, "[%d:v:0][%d:a:0]", i, i)
 	}
 	fmt.Fprintf(&fc, "concat=n=%d:v=1:a=1[v][a]", len(inputs))
-	args = append(args, "-filter_complex", fc.String(), "-map", "[v]", "-map", "[a]",
+	filter := fc.String()
+	if enc.FilterSuffix != "" {
+		filter = strings.Replace(filter, "[v][a]", "[vc][a];[vc]"+enc.FilterSuffix+"[v]", 1)
+	}
+	withGlobals := append([]string{}, enc.GlobalArgs...)
+	args = append(withGlobals, args...)
+	args = append(args, "-filter_complex", filter, "-map", "[v]", "-map", "[a]",
 		"-c:v", enc.Codec)
 	args = append(args, enc.Args...)
 	args = append(args, "-c:a", "aac", "-movflags", "+faststart", outPath)
@@ -82,9 +94,14 @@ func CopySlice(ctx context.Context, ffmpegPath, inPath, outPath string, start, d
 
 // Reencode transcodes one clip with the given encoder settings (used to
 // bring overlay-less segments to the same parameters as burned siblings so
-// the group still concats losslessly).
+// the group still concats losslessly, and for the compression slider).
 func Reencode(ctx context.Context, ffmpegPath, inPath, outPath string, enc EncodeSpec) error {
-	args := []string{"-i", inPath, "-c:v", enc.Codec}
+	args := append([]string{}, enc.GlobalArgs...)
+	args = append(args, "-i", inPath)
+	if enc.FilterSuffix != "" {
+		args = append(args, "-vf", enc.FilterSuffix)
+	}
+	args = append(args, "-c:v", enc.Codec)
 	args = append(args, enc.Args...)
 	args = append(args, "-c:a", "copy", "-movflags", "+faststart", outPath)
 	return runFFmpeg(ctx, ffmpegPath, args...)
@@ -95,11 +112,16 @@ func Reencode(ctx context.Context, ffmpegPath, inPath, outPath string, enc Encod
 // stream-copied. Rotation metadata is consumed by ffmpeg's default
 // autorotation so the overlay always lands on upright pixels.
 func BurnOverlay(ctx context.Context, ffmpegPath, mainPath, overlayPath, outPath string, enc EncodeSpec) error {
-	args := []string{
-		"-i", mainPath, "-i", overlayPath,
-		"-filter_complex", "[1][0]scale2ref[ovr][base];[base][ovr]overlay=format=auto",
-		"-c:v", enc.Codec,
+	filter := "[1][0]scale2ref[ovr][base];[base][ovr]overlay=format=auto"
+	if enc.FilterSuffix != "" {
+		filter += "," + enc.FilterSuffix
 	}
+	args := append([]string{}, enc.GlobalArgs...)
+	args = append(args,
+		"-i", mainPath, "-i", overlayPath,
+		"-filter_complex", filter,
+		"-c:v", enc.Codec,
+	)
 	args = append(args, enc.Args...)
 	args = append(args, "-c:a", "copy", "-movflags", "+faststart", outPath)
 	return runFFmpeg(ctx, ffmpegPath, args...)

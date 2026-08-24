@@ -34,6 +34,7 @@ func main() {
 	root.AddCommand(scanCmd())
 	root.AddCommand(runCmd())
 	root.AddCommand(estimateCmd())
+	root.AddCommand(toolsCmd())
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)

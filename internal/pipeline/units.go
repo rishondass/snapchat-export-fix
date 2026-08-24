@@ -97,7 +97,10 @@ func (ex *executor) deliverClean(ctx context.Context, m *match.Memory, localMain
 	switch {
 	case isVideo && plan.ForcesVideoReencode(ex.opts.VideoCompression):
 		enc := filepath.Join(unitDir, "compressed"+variant+".mp4")
-		if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, localMain, enc, plan.VideoEncode(ex.opts.VideoCompression)); err != nil {
+		err := ex.lanes.encode(ctx, ex.warns, m.Main.MemberPath, func(spec tools.EncodeSpec) error {
+			return tools.Reencode(ctx, ex.toolPaths.FFmpeg, localMain, enc, spec)
+		})
+		if err != nil {
 			return fmt.Errorf("compress video: %w", err)
 		}
 		outPath, ext = enc, "mp4"
@@ -126,7 +129,10 @@ func (ex *executor) burnSingle(ctx context.Context, m *match.Memory, localMain s
 	}
 	if isVideo {
 		out := filepath.Join(unitDir, "burned.mp4")
-		if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, localMain, localOverlay, out, plan.VideoEncode(ex.opts.VideoCompression)); err != nil {
+		err := ex.lanes.encode(ctx, ex.warns, m.Main.MemberPath, func(spec tools.EncodeSpec) error {
+			return tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, localMain, localOverlay, out, spec)
+		})
+		if err != nil {
 			return "", "", err
 		}
 		return out, "mp4", nil
@@ -230,28 +236,34 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 	captureTime := g.CaptureTime()
 	target := ex.target(first)
 
-	enc := plan.VideoEncode(ex.opts.VideoCompression)
-
 	// Burned output: every segment re-encoded uniformly (burn where an
-	// overlay exists) so the pieces concat losslessly afterwards.
+	// overlay exists) so the pieces concat losslessly afterwards. One lane
+	// acquisition covers the whole group — mixing GPU and CPU encoders
+	// within a group would break the -c copy concat (mismatched params).
 	if burn {
 		burnedSegs := make([]string, len(locals))
-		for i, m := range g.Memories {
-			out := filepath.Join(unitDir, fmt.Sprintf("enc-%03d.mp4", i))
-			if m.Overlay != nil {
-				ov, err := ex.extract(ctx, *m.Overlay, unitDir)
-				if err != nil {
-					return fmt.Errorf("extract overlay %d: %w", i+1, err)
+		err := ex.lanes.encode(ctx, ex.warns, first.Main.MemberPath, func(spec tools.EncodeSpec) error {
+			for i, m := range g.Memories {
+				out := filepath.Join(unitDir, fmt.Sprintf("enc-%03d.mp4", i))
+				if m.Overlay != nil {
+					ov, err := ex.extract(ctx, *m.Overlay, unitDir)
+					if err != nil {
+						return fmt.Errorf("extract overlay %d: %w", i+1, err)
+					}
+					if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, locals[i], ov, out, spec); err != nil {
+						return fmt.Errorf("burn segment %d: %w", i+1, err)
+					}
+				} else {
+					if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, locals[i], out, spec); err != nil {
+						return fmt.Errorf("re-encode segment %d: %w", i+1, err)
+					}
 				}
-				if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, locals[i], ov, out, enc); err != nil {
-					return fmt.Errorf("burn segment %d: %w", i+1, err)
-				}
-			} else {
-				if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, locals[i], out, enc); err != nil {
-					return fmt.Errorf("re-encode segment %d: %w", i+1, err)
-				}
+				burnedSegs[i] = out
 			}
-			burnedSegs[i] = out
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		joined := filepath.Join(unitDir, "joined-burned.mp4")
 		if err := tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, burnedSegs, joined); err != nil {
@@ -274,22 +286,30 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 	switch {
 	case plan.ForcesVideoReencode(ex.opts.VideoCompression):
 		// Compression slider active: every segment goes through one encode
-		// at the selected level, then joins losslessly.
+		// at the selected level (single lane hold — see burn path), then
+		// joins losslessly.
 		encSegs := make([]string, len(locals))
-		for i, p := range locals {
-			out := filepath.Join(unitDir, fmt.Sprintf("cln-%03d.mp4", i))
-			if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, p, out, enc); err != nil {
-				return fmt.Errorf("compress segment %d: %w", i+1, err)
+		err = ex.lanes.encode(ctx, ex.warns, first.Main.MemberPath, func(spec tools.EncodeSpec) error {
+			for i, p := range locals {
+				out := filepath.Join(unitDir, fmt.Sprintf("cln-%03d.mp4", i))
+				if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, p, out, spec); err != nil {
+					return fmt.Errorf("compress segment %d: %w", i+1, err)
+				}
+				encSegs[i] = out
 			}
-			encSegs[i] = out
+			return nil
+		})
+		if err == nil {
+			err = tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, encSegs, joined)
 		}
-		err = tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, encSegs, joined)
 	case uniform:
 		err = tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, locals, joined)
 	default:
 		ex.warns.Add(report.CodecMismatchReencode, report.SevWarn, first.Main.MemberPath,
 			"segment codec parameters differ; re-encoding to join")
-		err = tools.ConcatReencode(ctx, ex.toolPaths.FFmpeg, locals, joined, enc)
+		err = ex.lanes.encode(ctx, ex.warns, first.Main.MemberPath, func(spec tools.EncodeSpec) error {
+			return tools.ConcatReencode(ctx, ex.toolPaths.FFmpeg, locals, joined, spec)
+		})
 	}
 	if err != nil {
 		return fmt.Errorf("concat: %w", err)

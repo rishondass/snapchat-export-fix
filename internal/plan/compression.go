@@ -49,13 +49,37 @@ var jpegQ = map[Level]int{
 	High:     74,
 }
 
-// VideoEncode returns the CPU encoder settings for a level. (M6 adds
-// hardware-encoder variants of this table.)
+// VideoEncode returns the CPU encoder settings for a level. The -threads
+// cap keeps parallel-file encoding from oversubscribing cores (parallel
+// files scale better than per-encode threads).
 func VideoEncode(level Level) tools.EncodeSpec {
 	return tools.EncodeSpec{
 		Codec: "libx264",
-		Args:  []string{"-crf", crf[level], "-preset", "medium", "-pix_fmt", "yuv420p"},
+		Args:  []string{"-crf", crf[level], "-preset", "medium", "-pix_fmt", "yuv420p", "-threads", "4"},
 	}
+}
+
+// Tier maps a slider level to the 0..3 quality index shared with the
+// hardware encoder table.
+func Tier(level Level) int {
+	switch level {
+	case Low:
+		return 1
+	case Medium:
+		return 2
+	case High:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// VideoEncodeFor picks the hardware spec when a GPU is available, else CPU.
+func VideoEncodeFor(level Level, hw *tools.HWAccel) tools.EncodeSpec {
+	if hw == nil {
+		return VideoEncode(level)
+	}
+	return tools.HWEncodeSpec(hw.Vendor, Tier(level))
 }
 
 // JPEGQuality returns the JPEG quality for composited/recompressed photos.

@@ -50,6 +50,14 @@ type Options struct {
 	// Compression sliders (plan.Lossless when unset).
 	VideoCompression plan.Level
 	ImageCompression plan.Level
+
+	// HWAccel: "auto" (default) probes for a working GPU encoder, "none"
+	// forces CPU, or a vendor name (nvenc|qsv|vaapi|amf|videotoolbox).
+	HWAccel string
+	// GPUSessions bounds concurrent GPU encodes; 0 = vendor default.
+	GPUSessions int
+	// EncodeCPUSlots bounds concurrent CPU encodes; 0 = max(1, NumCPU/2).
+	EncodeCPUSlots int
 }
 
 func (o *Options) defaults() {
@@ -67,6 +75,12 @@ func (o *Options) defaults() {
 	}
 	if o.ImageCompression == "" {
 		o.ImageCompression = plan.Lossless
+	}
+	if o.HWAccel == "" {
+		o.HWAccel = "auto"
+	}
+	if o.EncodeCPUSlots <= 0 {
+		o.EncodeCPUSlots = max(1, runtime.NumCPU()/2)
 	}
 }
 
@@ -154,11 +168,28 @@ func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, group
 		srcByID[s.ID()] = s
 	}
 
+	var hw *tools.HWAccel
+	if needsFFmpeg && opts.HWAccel != "none" {
+		prefer := tools.HWVendor("")
+		if opts.HWAccel != "auto" {
+			prefer = tools.HWVendor(opts.HWAccel)
+		}
+		hw = tools.ProbeHWAccel(ctx, toolPaths.FFmpeg, prefer)
+		if hw == nil {
+			if prefer != "" {
+				warns.Add(report.HWAccelFallback, report.SevWarn, string(prefer),
+					"requested hardware encoder unavailable; using CPU")
+			}
+			slog.Info("encoding on CPU (no working hardware encoder)")
+		}
+	}
+
 	stats := &Stats{}
 	ex := &executor{
 		opts: opts, toolPaths: toolPaths, pool: pool, tz: tz, org: org,
 		srcByID: srcByID, tempRoot: tempRoot,
 		warns: &safeCollector{c: warns}, stats: stats,
+		lanes: newEncodeLanes(hw, opts.VideoCompression, opts.GPUSessions, opts.EncodeCPUSlots),
 	}
 
 	// Group members are processed inside their group unit, not as singles.
@@ -225,6 +256,7 @@ type executor struct {
 	tempRoot  string
 	warns     *safeCollector
 	stats     *Stats
+	lanes     *encodeLanes
 }
 
 // target builds the metadata plan for a memory.

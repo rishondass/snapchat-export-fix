@@ -75,6 +75,8 @@ func runCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.MergeSegments, "merge-segments", true, "rejoin chopped multi-snap recordings")
 	cmd.Flags().StringVar(&videoComp, "video-compression", "lossless", "video compression: lossless | low | medium | high")
 	cmd.Flags().StringVar(&imageComp, "image-compression", "lossless", "image compression: lossless | low | medium | high")
+	cmd.Flags().StringVar(&opts.HWAccel, "hwaccel", "auto", "GPU encoding: auto | none | nvenc | qsv | vaapi | amf | videotoolbox")
+	cmd.Flags().IntVar(&opts.GPUSessions, "gpu-sessions", 0, "max concurrent GPU encodes (0 = vendor default)")
 	return cmd
 }
 
