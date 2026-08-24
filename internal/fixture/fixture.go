@@ -47,6 +47,9 @@ type Spec struct {
 	// FlattenMtimes destroys mtimes (folder output only), simulating
 	// extraction tools that stamp files with the extraction time.
 	FlattenMtimes bool
+	// VideoBytes, when set, is used for video -main members instead of the
+	// undecodable stub — integration tests supply a real ffmpeg-made clip.
+	VideoBytes []byte
 }
 
 // MultiSnap appends n video segments spaced gap apart sharing one location.
@@ -126,7 +129,7 @@ func GenerateZips(dir string, spec Spec) ([]string, error) {
 		}
 		zi := idx % parts
 		mtime := it.Time.Add(spec.MtimeOffset)
-		for _, m := range itemMembers(it, idx) {
+		for _, m := range itemMembers(it, idx, spec.VideoBytes) {
 			if err := addMember(zi, m.name, mtime, m.data); err != nil {
 				return nil, err
 			}
@@ -165,7 +168,7 @@ func GenerateFolder(dir string, spec Spec) error {
 		if it.OmitFile {
 			continue
 		}
-		for _, m := range itemMembers(it, idx) {
+		for _, m := range itemMembers(it, idx, spec.VideoBytes) {
 			p := filepath.Join(dir, filepath.FromSlash(m.name))
 			if err := os.WriteFile(p, m.data, 0o644); err != nil {
 				return err
@@ -211,7 +214,7 @@ type member struct {
 	data []byte
 }
 
-func itemMembers(it Item, idx int) []member {
+func itemMembers(it Item, idx int, videoBytes []byte) []member {
 	uuid := it.UUID
 	if uuid == "" {
 		uuid = fmt.Sprintf("%08x-0000-4000-8000-%012x", idx, idx)
@@ -223,7 +226,11 @@ func itemMembers(it Item, idx int) []member {
 	var mainData []byte
 	if it.Type == export.MediaVideo {
 		mainName = base + "-main.mp4"
-		mainData = StubMP4()
+		if len(videoBytes) > 0 {
+			mainData = videoBytes
+		} else {
+			mainData = StubMP4()
+		}
 	} else {
 		mainName = base + "-main.jpg"
 		mainData = TinyJPEG(colorFor(idx))

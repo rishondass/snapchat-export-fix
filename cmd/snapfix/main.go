@@ -32,6 +32,7 @@ func main() {
 		SilenceErrors: true,
 	}
 	root.AddCommand(scanCmd())
+	root.AddCommand(runCmd())
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)

@@ -22,6 +22,7 @@ const (
 	TZFallbackUsed        Code = "TZ_FALLBACK_USED"
 	HWAccelFallback       Code = "HWACCEL_FALLBACK"
 	OrphanOverlay         Code = "ORPHAN_OVERLAY"
+	MetadataWriteFailed   Code = "METADATA_WRITE_FAILED"
 )
 
 // Severity ranks a warning.
