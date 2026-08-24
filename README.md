@@ -1,4 +1,4 @@
-# snapfix
+# Snapchat Export Fix
 
 **Repair your Snapchat Memories export.** Snapchat's "Download My Data" gives you your
 memories — but broken for any photo library:
