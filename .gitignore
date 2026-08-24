@@ -1,0 +1,24 @@
+# Binaries
+/snapfix
+/snapfix.exe
+/dist/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/playwright-report/
+web/test-results/
+
+# Runtime data
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Test artifacts
+/testdata/tmp/
+coverage.out
+
+# OS noise
+.DS_Store
+Thumbs.db
