@@ -442,6 +442,23 @@ func (s *Store) ListWarnings(jobID int64, f WarningFilter) ([]report.Warning, er
 	return out, rows.Err()
 }
 
+// CountWarnings returns the total matching a filter (for pagination).
+func (s *Store) CountWarnings(jobID int64, f WarningFilter) (int, error) {
+	q := `SELECT COUNT(*) FROM warnings WHERE job_id = ?`
+	args := []any{jobID}
+	if f.Code != "" {
+		q += ` AND code = ?`
+		args = append(args, f.Code)
+	}
+	if f.Severity != nil {
+		q += ` AND severity = ?`
+		args = append(args, *f.Severity)
+	}
+	var n int
+	err := s.db.QueryRow(q, args...).Scan(&n)
+	return n, err
+}
+
 // WarningCounts returns totals by severity for a job.
 func (s *Store) WarningCounts(jobID int64) (map[int]int, error) {
 	rows, err := s.db.Query(`SELECT severity, COUNT(*) FROM warnings WHERE job_id = ? GROUP BY severity`, jobID)

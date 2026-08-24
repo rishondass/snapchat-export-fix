@@ -30,7 +30,12 @@ func main() {
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		// Double-clicking the binary (or bare `snapfix`) starts the web UI.
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runServe("", false)
+		},
 	}
+	root.AddCommand(serveCmd())
 	root.AddCommand(scanCmd())
 	root.AddCommand(runCmd())
 	root.AddCommand(estimateCmd())
