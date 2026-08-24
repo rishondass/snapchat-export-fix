@@ -22,6 +22,7 @@ import (
 	"github.com/snapfix/snapfix/internal/match"
 	"github.com/snapfix/snapfix/internal/meta"
 	"github.com/snapfix/snapfix/internal/output"
+	"github.com/snapfix/snapfix/internal/plan"
 	"github.com/snapfix/snapfix/internal/report"
 	"github.com/snapfix/snapfix/internal/tools"
 )
@@ -45,7 +46,10 @@ type Options struct {
 
 	OverlayMode   string // Overlay* constants; default burnin_keep_clean
 	MergeSegments bool
-	JPEGQuality   int // for composited images; 0 = 95
+
+	// Compression sliders (plan.Lossless when unset).
+	VideoCompression plan.Level
+	ImageCompression plan.Level
 }
 
 func (o *Options) defaults() {
@@ -58,8 +62,11 @@ func (o *Options) defaults() {
 	if o.OverlayMode == "" {
 		o.OverlayMode = OverlayBurnKeepClean
 	}
-	if o.JPEGQuality <= 0 {
-		o.JPEGQuality = 95
+	if o.VideoCompression == "" {
+		o.VideoCompression = plan.Lossless
+	}
+	if o.ImageCompression == "" {
+		o.ImageCompression = plan.Lossless
 	}
 }
 
@@ -103,12 +110,11 @@ func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, group
 	if opts.MergeSegments && len(groups) > 0 {
 		needsFFmpeg = true
 	}
-	if opts.burnOverlays() {
-		for _, m := range mres.Memories {
-			if m.Overlay != nil && m.IsVideo() {
-				needsFFmpeg = true
-				break
-			}
+	for _, m := range mres.Memories {
+		if m.IsVideo() && (plan.ForcesVideoReencode(opts.VideoCompression) ||
+			(opts.burnOverlays() && m.Overlay != nil)) {
+			needsFFmpeg = true
+			break
 		}
 	}
 	if needsFFmpeg && (toolPaths.FFmpeg == "" || toolPaths.FFprobe == "") {

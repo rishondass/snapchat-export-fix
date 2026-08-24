@@ -72,6 +72,14 @@ func ConcatReencode(ctx context.Context, ffmpegPath string, inputs []string, out
 	return runFFmpeg(ctx, ffmpegPath, args...)
 }
 
+// CopySlice cuts [start, start+dur) losslessly (keyframe-snapped input
+// seek), used by the compression estimator to sample representative slices.
+func CopySlice(ctx context.Context, ffmpegPath, inPath, outPath string, start, dur float64) error {
+	return runFFmpeg(ctx, ffmpegPath,
+		"-ss", fmt.Sprintf("%.3f", start), "-t", fmt.Sprintf("%.3f", dur),
+		"-i", inPath, "-c", "copy", outPath)
+}
+
 // Reencode transcodes one clip with the given encoder settings (used to
 // bring overlay-less segments to the same parameters as burned siblings so
 // the group still concats losslessly).

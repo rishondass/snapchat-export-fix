@@ -11,6 +11,7 @@ import (
 	"github.com/snapfix/snapfix/internal/match"
 	"github.com/snapfix/snapfix/internal/media"
 	"github.com/snapfix/snapfix/internal/output"
+	"github.com/snapfix/snapfix/internal/plan"
 	"github.com/snapfix/snapfix/internal/report"
 	"github.com/snapfix/snapfix/internal/tools"
 )
@@ -80,20 +81,39 @@ func (ex *executor) doSingle(ctx context.Context, m *match.Memory) error {
 		if !ex.opts.keepClean() {
 			return nil
 		}
-		// Fall through to also deliver the clean copy as a variant.
-		if err := ex.writeMeta(ctx, target, localMain, isVideo); err != nil {
-			return err
+		return ex.deliverClean(ctx, m, localMain, isVideo, unitDir, "clean", subdir)
+	}
+	return ex.deliverClean(ctx, m, localMain, isVideo, unitDir, "", subdir)
+}
+
+// deliverClean ships the overlay-free copy, applying the compression slider
+// (lossless keeps original bytes; other levels re-encode).
+func (ex *executor) deliverClean(ctx context.Context, m *match.Memory, localMain string, isVideo bool, unitDir, variant, subdir string) error {
+	captureTime := m.CaptureTime()
+	target := ex.target(m)
+	outPath := localMain
+	ext := m.Main.Ext
+
+	switch {
+	case isVideo && plan.ForcesVideoReencode(ex.opts.VideoCompression):
+		enc := filepath.Join(unitDir, "compressed"+variant+".mp4")
+		if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, localMain, enc, plan.VideoEncode(ex.opts.VideoCompression)); err != nil {
+			return fmt.Errorf("compress video: %w", err)
 		}
-		rel = ex.org.Reserve(captureTime, m.Main.UUID, "clean", subdir, m.Main.Ext)
-		_, err = output.Finalize(localMain, ex.opts.OutDir, rel, captureTime)
-		return err
+		outPath, ext = enc, "mp4"
+	case !isVideo && plan.ForcesImageReencode(ex.opts.ImageCompression) && m.Main.Ext != "png":
+		enc := filepath.Join(unitDir, "compressed"+variant+".jpg")
+		if err := media.RecompressImage(localMain, enc, plan.JPEGQuality(ex.opts.ImageCompression)); err != nil {
+			return fmt.Errorf("compress image: %w", err)
+		}
+		outPath, ext = enc, "jpg"
 	}
 
-	if err := ex.writeMeta(ctx, target, localMain, isVideo); err != nil {
+	if err := ex.writeMeta(ctx, target, outPath, isVideo); err != nil {
 		return err
 	}
-	rel := ex.org.Reserve(captureTime, m.Main.UUID, "", subdir, m.Main.Ext)
-	_, err = output.Finalize(localMain, ex.opts.OutDir, rel, captureTime)
+	rel := ex.org.Reserve(captureTime, m.Main.UUID, variant, subdir, ext)
+	_, err := output.Finalize(outPath, ex.opts.OutDir, rel, captureTime)
 	return err
 }
 
@@ -106,7 +126,7 @@ func (ex *executor) burnSingle(ctx context.Context, m *match.Memory, localMain s
 	}
 	if isVideo {
 		out := filepath.Join(unitDir, "burned.mp4")
-		if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, localMain, localOverlay, out, tools.DefaultEncode()); err != nil {
+		if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, localMain, localOverlay, out, plan.VideoEncode(ex.opts.VideoCompression)); err != nil {
 			return "", "", err
 		}
 		return out, "mp4", nil
@@ -116,7 +136,7 @@ func (ex *executor) burnSingle(ctx context.Context, m *match.Memory, localMain s
 		ext = "png"
 	}
 	out := filepath.Join(unitDir, "burned."+ext)
-	res, err := media.CompositeImage(localMain, localOverlay, out, ex.opts.JPEGQuality)
+	res, err := media.CompositeImage(localMain, localOverlay, out, plan.JPEGQuality(ex.opts.ImageCompression))
 	if err != nil {
 		return "", "", err
 	}
@@ -210,6 +230,8 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 	captureTime := g.CaptureTime()
 	target := ex.target(first)
 
+	enc := plan.VideoEncode(ex.opts.VideoCompression)
+
 	// Burned output: every segment re-encoded uniformly (burn where an
 	// overlay exists) so the pieces concat losslessly afterwards.
 	if burn {
@@ -221,11 +243,11 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 				if err != nil {
 					return fmt.Errorf("extract overlay %d: %w", i+1, err)
 				}
-				if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, locals[i], ov, out, tools.DefaultEncode()); err != nil {
+				if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, locals[i], ov, out, enc); err != nil {
 					return fmt.Errorf("burn segment %d: %w", i+1, err)
 				}
 			} else {
-				if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, locals[i], out, tools.DefaultEncode()); err != nil {
+				if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, locals[i], out, enc); err != nil {
 					return fmt.Errorf("re-encode segment %d: %w", i+1, err)
 				}
 			}
@@ -249,12 +271,25 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 
 	// Clean output (primary when not burning; "-clean" variant otherwise).
 	joined := filepath.Join(unitDir, "joined.mp4")
-	if uniform {
+	switch {
+	case plan.ForcesVideoReencode(ex.opts.VideoCompression):
+		// Compression slider active: every segment goes through one encode
+		// at the selected level, then joins losslessly.
+		encSegs := make([]string, len(locals))
+		for i, p := range locals {
+			out := filepath.Join(unitDir, fmt.Sprintf("cln-%03d.mp4", i))
+			if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, p, out, enc); err != nil {
+				return fmt.Errorf("compress segment %d: %w", i+1, err)
+			}
+			encSegs[i] = out
+		}
+		err = tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, encSegs, joined)
+	case uniform:
 		err = tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, locals, joined)
-	} else {
+	default:
 		ex.warns.Add(report.CodecMismatchReencode, report.SevWarn, first.Main.MemberPath,
 			"segment codec parameters differ; re-encoding to join")
-		err = tools.ConcatReencode(ctx, ex.toolPaths.FFmpeg, locals, joined, tools.DefaultEncode())
+		err = tools.ConcatReencode(ctx, ex.toolPaths.FFmpeg, locals, joined, enc)
 	}
 	if err != nil {
 		return fmt.Errorf("concat: %w", err)

@@ -70,6 +70,34 @@ func CompositeImage(basePath, overlayPath, outPath string, jpegQuality int) (Com
 	return res, out.Sync()
 }
 
+// RecompressImage re-encodes a photo at the given JPEG quality (compression
+// slider ≠ lossless). PNG stays PNG (lossless format — recompression would
+// not shrink pixels); JPEG/WebP/GIF become JPEG at quality q.
+func RecompressImage(inPath, outPath string, q int) error {
+	img, format, err := decodeFile(inPath)
+	if err != nil {
+		return fmt.Errorf("decode: %w", err)
+	}
+	out, err := os.Create(outPath)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if format == "png" {
+		if err := png.Encode(out, img); err != nil {
+			return err
+		}
+	} else {
+		if q <= 0 || q > 100 {
+			q = 90
+		}
+		if err := jpeg.Encode(out, img, &jpeg.Options{Quality: q}); err != nil {
+			return err
+		}
+	}
+	return out.Sync()
+}
+
 func decodeFile(path string) (image.Image, string, error) {
 	f, err := os.Open(path)
 	if err != nil {

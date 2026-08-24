@@ -10,19 +10,29 @@ import (
 	"github.com/snapfix/snapfix/internal/ingest"
 	"github.com/snapfix/snapfix/internal/match"
 	"github.com/snapfix/snapfix/internal/pipeline"
+	"github.com/snapfix/snapfix/internal/plan"
 	"github.com/snapfix/snapfix/internal/report"
 )
 
 func runCmd() *cobra.Command {
 	var opts pipeline.Options
 	var gapSec int
+	var videoComp, imageComp string
 	cmd := &cobra.Command{
 		Use:   "run [export.zip|folder ...]",
-		Short: "Process an export: restore metadata + GPS, organize output",
+		Short: "Process an export: restore metadata + GPS, merge multi-snaps, composite overlays",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := contextOf(cmd)
 			start := time.Now()
+
+			var err error
+			if opts.VideoCompression, err = plan.ParseLevel(videoComp); err != nil {
+				return err
+			}
+			if opts.ImageCompression, err = plan.ParseLevel(imageComp); err != nil {
+				return err
+			}
 
 			res, err := ingest.Scan(ctx, args)
 			if err != nil {
@@ -63,7 +73,8 @@ func runCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.OverlayMode, "overlays", pipeline.OverlayBurnKeepClean,
 		"overlay handling: burnin_keep_clean | burnin_only | clean_only")
 	cmd.Flags().BoolVar(&opts.MergeSegments, "merge-segments", true, "rejoin chopped multi-snap recordings")
-	cmd.Flags().IntVar(&opts.JPEGQuality, "jpeg-quality", 95, "JPEG quality for composited photos")
+	cmd.Flags().StringVar(&videoComp, "video-compression", "lossless", "video compression: lossless | low | medium | high")
+	cmd.Flags().StringVar(&imageComp, "image-compression", "lossless", "image compression: lossless | low | medium | high")
 	return cmd
 }
 
