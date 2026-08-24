@@ -1,5 +1,6 @@
-// Package pipeline executes the repair plan: extract → verify → write
-// metadata → finalize, with bounded parallelism.
+// Package pipeline executes the repair plan: extract → verify → merge
+// segments → composite overlays → write metadata → finalize, with bounded
+// parallelism.
 package pipeline
 
 import (
@@ -16,13 +17,20 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/snapfix/snapfix/internal/group"
 	"github.com/snapfix/snapfix/internal/ingest"
 	"github.com/snapfix/snapfix/internal/match"
-	"github.com/snapfix/snapfix/internal/media"
 	"github.com/snapfix/snapfix/internal/meta"
 	"github.com/snapfix/snapfix/internal/output"
 	"github.com/snapfix/snapfix/internal/report"
 	"github.com/snapfix/snapfix/internal/tools"
+)
+
+// Overlay handling modes (chosen by the user at import).
+const (
+	OverlayBurnKeepClean = "burnin_keep_clean"
+	OverlayBurnOnly      = "burnin_only"
+	OverlayCleanOnly     = "clean_only"
 )
 
 // Options configures one run.
@@ -34,6 +42,10 @@ type Options struct {
 	ExifWorkers int    // 0 = 3
 	Structure   string // output.Structure*
 	Pattern     string // filename pattern
+
+	OverlayMode   string // Overlay* constants; default burnin_keep_clean
+	MergeSegments bool
+	JPEGQuality   int // for composited images; 0 = 95
 }
 
 func (o *Options) defaults() {
@@ -43,7 +55,16 @@ func (o *Options) defaults() {
 	if o.ExifWorkers <= 0 {
 		o.ExifWorkers = 3
 	}
+	if o.OverlayMode == "" {
+		o.OverlayMode = OverlayBurnKeepClean
+	}
+	if o.JPEGQuality <= 0 {
+		o.JPEGQuality = 95
+	}
 }
+
+func (o *Options) burnOverlays() bool { return o.OverlayMode != OverlayCleanOnly }
+func (o *Options) keepClean() bool    { return o.OverlayMode != OverlayBurnOnly }
 
 // Stats counts unit outcomes.
 type Stats struct {
@@ -64,15 +85,36 @@ func (s *safeCollector) Add(code report.Code, sev report.Severity, subject, form
 	s.c.Add(code, sev, subject, format, args...)
 }
 
-// Run processes all memories. Warnings append to warns; per-unit failures
-// do not abort the run.
-func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, opts Options, warns *report.Collector) (*Stats, error) {
+// Run processes all memories and segment groups. Warnings append to warns;
+// per-unit failures do not abort the run.
+func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, groups []*group.Group, opts Options, warns *report.Collector) (*Stats, error) {
 	opts.defaults()
+	switch opts.OverlayMode {
+	case OverlayBurnKeepClean, OverlayBurnOnly, OverlayCleanOnly:
+	default:
+		return nil, fmt.Errorf("unknown overlay mode %q", opts.OverlayMode)
+	}
 
 	toolPaths := tools.Detect("")
 	if toolPaths.ExifTool == "" {
 		return nil, fmt.Errorf("exiftool not found — %s", tools.InstallHint(tools.ExifTool))
 	}
+	needsFFmpeg := false
+	if opts.MergeSegments && len(groups) > 0 {
+		needsFFmpeg = true
+	}
+	if opts.burnOverlays() {
+		for _, m := range mres.Memories {
+			if m.Overlay != nil && m.IsVideo() {
+				needsFFmpeg = true
+				break
+			}
+		}
+	}
+	if needsFFmpeg && (toolPaths.FFmpeg == "" || toolPaths.FFprobe == "") {
+		return nil, fmt.Errorf("ffmpeg/ffprobe required for segment merging and video overlays — %s", tools.InstallHint(tools.FFmpeg))
+	}
+
 	pool, err := tools.NewExifPool(toolPaths.ExifTool, opts.ExifWorkers)
 	if err != nil {
 		return nil, err
@@ -106,28 +148,58 @@ func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, opts 
 		srcByID[s.ID()] = s
 	}
 
-	sc := &safeCollector{c: warns}
 	stats := &Stats{}
 	ex := &executor{
-		opts: opts, pool: pool, tz: tz, org: org,
-		srcByID: srcByID, tempRoot: tempRoot, warns: sc, stats: stats,
+		opts: opts, toolPaths: toolPaths, pool: pool, tz: tz, org: org,
+		srcByID: srcByID, tempRoot: tempRoot,
+		warns: &safeCollector{c: warns}, stats: stats,
+	}
+
+	// Group members are processed inside their group unit, not as singles.
+	grouped := make(map[*match.Memory]bool)
+	var groupUnits []*group.Group
+	if opts.MergeSegments {
+		for _, g := range groups {
+			groupUnits = append(groupUnits, g)
+			for _, m := range g.Memories {
+				grouped[m] = true
+			}
+		}
+	}
+
+	totalUnits := len(mres.Memories) - len(grouped) + len(groupUnits)
+	var progressCount atomic.Int64
+	tick := func() {
+		n := progressCount.Add(1)
+		if n%200 == 0 || n == int64(totalUnits) {
+			slog.Info("progress", "done", n, "total", totalUnits)
+		}
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(opts.Workers)
-	total := len(mres.Memories)
-	for i, m := range mres.Memories {
+	for _, m := range mres.Memories {
+		if grouped[m] {
+			continue
+		}
 		m := m
-		i := i
 		g.Go(func() error {
 			if err := gctx.Err(); err != nil {
 				return err
 			}
 			ex.processSingle(gctx, m)
-			done := stats.Done.Load() + stats.Failed.Load() + stats.Skipped.Load()
-			if done%200 == 0 || i == total-1 {
-				slog.Info("progress", "done", done, "total", total)
+			tick()
+			return nil
+		})
+	}
+	for _, gu := range groupUnits {
+		gu := gu
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
 			}
+			ex.processGroup(gctx, gu)
+			tick()
 			return nil
 		})
 	}
@@ -138,80 +210,15 @@ func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, opts 
 }
 
 type executor struct {
-	opts     Options
-	pool     *tools.ExifPool
-	tz       *meta.TZResolver
-	org      *output.Organizer
-	srcByID  map[string]ingest.Source
-	tempRoot string
-	warns    *safeCollector
-	stats    *Stats
-}
-
-// processSingle handles one memory with no segment merging (M2 behavior;
-// groups gain a dedicated path in M3).
-func (ex *executor) processSingle(ctx context.Context, m *match.Memory) {
-	if err := ex.doSingle(ctx, m); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		ex.stats.Failed.Add(1)
-		ex.warns.Add(report.MetadataWriteFailed, report.SevError, m.Main.MemberPath, "%v", err)
-		return
-	}
-	ex.stats.Done.Add(1)
-}
-
-func (ex *executor) doSingle(ctx context.Context, m *match.Memory) error {
-	unitDir, err := os.MkdirTemp(ex.tempRoot, "u-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(unitDir)
-
-	localMain, err := ex.extract(ctx, m.Main, unitDir)
-	if err != nil {
-		return fmt.Errorf("extract: %w", err)
-	}
-
-	kind, err := media.SniffFile(localMain)
-	if err != nil {
-		return fmt.Errorf("sniff: %w", err)
-	}
-	captureTime := m.CaptureTime()
-	if !media.Readable(kind) {
-		// Suspected encrypted (My Eyes Only) or corrupt: deliver untouched
-		// for the user to inspect, under unprocessed/.
-		rel := path.Join("unprocessed", path.Base(m.Main.MemberPath))
-		if _, err := output.Finalize(localMain, ex.opts.OutDir, rel, captureTime); err != nil {
-			return err
-		}
-		ex.warns.Add(report.UnreadableFile, report.SevWarn, m.Main.MemberPath,
-			"unreadable media (possibly My Eyes Only encrypted); copied to unprocessed/ as-is")
-		ex.stats.Skipped.Add(1)
-		return nil
-	}
-
-	target := ex.target(m)
-	var args []string
-	if kind == media.KindMP4 {
-		args = meta.VideoArgs(target, localMain)
-	} else {
-		args = meta.ImageArgs(target, localMain)
-	}
-	if _, err := ex.pool.Run(ctx, args...); err != nil {
-		return fmt.Errorf("write metadata: %w", err)
-	}
-
-	subdir := ""
-	if m.Confidence == match.Unmatched {
-		subdir = "unmatched"
-	}
-	rel := ex.org.Reserve(captureTime, m.Main.UUID, "", subdir, m.Main.Ext)
-	if _, err := output.Finalize(localMain, ex.opts.OutDir, rel, captureTime); err != nil {
-		return err
-	}
-	return nil
+	opts      Options
+	toolPaths tools.Paths
+	pool      *tools.ExifPool
+	tz        *meta.TZResolver
+	org       *output.Organizer
+	srcByID   map[string]ingest.Source
+	tempRoot  string
+	warns     *safeCollector
+	stats     *Stats
 }
 
 // target builds the metadata plan for a memory.
@@ -256,4 +263,18 @@ func (ex *executor) extract(ctx context.Context, f ingest.MediaFile, unitDir str
 		return "", err
 	}
 	return dst, nil
+}
+
+// writeMeta runs the exiftool write for one file.
+func (ex *executor) writeMeta(ctx context.Context, t meta.Target, localPath string, isVideo bool) error {
+	var args []string
+	if isVideo {
+		args = meta.VideoArgs(t, localPath)
+	} else {
+		args = meta.ImageArgs(t, localPath)
+	}
+	if _, err := ex.pool.Run(ctx, args...); err != nil {
+		return fmt.Errorf("write metadata: %w", err)
+	}
+	return nil
 }

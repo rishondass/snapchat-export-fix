@@ -1,0 +1,272 @@
+package pipeline
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+
+	"github.com/snapfix/snapfix/internal/group"
+	"github.com/snapfix/snapfix/internal/match"
+	"github.com/snapfix/snapfix/internal/media"
+	"github.com/snapfix/snapfix/internal/output"
+	"github.com/snapfix/snapfix/internal/report"
+	"github.com/snapfix/snapfix/internal/tools"
+)
+
+// processSingle handles one standalone memory.
+func (ex *executor) processSingle(ctx context.Context, m *match.Memory) {
+	if err := ex.doSingle(ctx, m); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		ex.stats.Failed.Add(1)
+		ex.warns.Add(report.MetadataWriteFailed, report.SevError, m.Main.MemberPath, "%v", err)
+		return
+	}
+	ex.stats.Done.Add(1)
+}
+
+func (ex *executor) doSingle(ctx context.Context, m *match.Memory) error {
+	unitDir, err := os.MkdirTemp(ex.tempRoot, "u-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(unitDir)
+
+	localMain, err := ex.extract(ctx, m.Main, unitDir)
+	if err != nil {
+		return fmt.Errorf("extract: %w", err)
+	}
+	kind, err := media.SniffFile(localMain)
+	if err != nil {
+		return fmt.Errorf("sniff: %w", err)
+	}
+	captureTime := m.CaptureTime()
+	if !media.Readable(kind) {
+		return ex.deliverUnprocessed(m, localMain)
+	}
+
+	target := ex.target(m)
+	isVideo := kind == media.KindMP4
+	subdir := ""
+	if m.Confidence == match.Unmatched {
+		subdir = "unmatched"
+	}
+
+	burn := ex.opts.burnOverlays() && m.Overlay != nil
+	var burnedPath string
+	var burnedExt string
+	if burn {
+		burnedPath, burnedExt, err = ex.burnSingle(ctx, m, localMain, isVideo, unitDir)
+		if err != nil {
+			// Burn failures should not cost the user the media: fall back to
+			// the clean file with a warning.
+			ex.warns.Add(report.MetadataWriteFailed, report.SevWarn, m.Main.MemberPath,
+				"overlay burn-in failed (%v); delivering clean copy only", err)
+			burn = false
+		}
+	}
+
+	if burn {
+		if err := ex.writeMeta(ctx, target, burnedPath, isVideo); err != nil {
+			return err
+		}
+		rel := ex.org.Reserve(captureTime, m.Main.UUID, "", subdir, burnedExt)
+		if _, err := output.Finalize(burnedPath, ex.opts.OutDir, rel, captureTime); err != nil {
+			return err
+		}
+		if !ex.opts.keepClean() {
+			return nil
+		}
+		// Fall through to also deliver the clean copy as a variant.
+		if err := ex.writeMeta(ctx, target, localMain, isVideo); err != nil {
+			return err
+		}
+		rel = ex.org.Reserve(captureTime, m.Main.UUID, "clean", subdir, m.Main.Ext)
+		_, err = output.Finalize(localMain, ex.opts.OutDir, rel, captureTime)
+		return err
+	}
+
+	if err := ex.writeMeta(ctx, target, localMain, isVideo); err != nil {
+		return err
+	}
+	rel := ex.org.Reserve(captureTime, m.Main.UUID, "", subdir, m.Main.Ext)
+	_, err = output.Finalize(localMain, ex.opts.OutDir, rel, captureTime)
+	return err
+}
+
+// burnSingle composites the overlay onto one photo or video, returning the
+// burned temp file and its extension.
+func (ex *executor) burnSingle(ctx context.Context, m *match.Memory, localMain string, isVideo bool, unitDir string) (string, string, error) {
+	localOverlay, err := ex.extract(ctx, *m.Overlay, unitDir)
+	if err != nil {
+		return "", "", fmt.Errorf("extract overlay: %w", err)
+	}
+	if isVideo {
+		out := filepath.Join(unitDir, "burned.mp4")
+		if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, localMain, localOverlay, out, tools.DefaultEncode()); err != nil {
+			return "", "", err
+		}
+		return out, "mp4", nil
+	}
+	ext := "jpg"
+	if m.Main.Ext == "png" {
+		ext = "png"
+	}
+	out := filepath.Join(unitDir, "burned."+ext)
+	res, err := media.CompositeImage(localMain, localOverlay, out, ex.opts.JPEGQuality)
+	if err != nil {
+		return "", "", err
+	}
+	if res.Resized {
+		ex.warns.Add(report.OverlayDimMismatch, report.SevInfo, m.Main.MemberPath,
+			"overlay dimensions differed from the photo; overlay was scaled to fit")
+	}
+	return out, ext, nil
+}
+
+// deliverUnprocessed ships an unreadable (suspected encrypted) file as-is.
+func (ex *executor) deliverUnprocessed(m *match.Memory, localMain string) error {
+	ct := m.CaptureTime()
+	rel := path.Join("unprocessed", path.Base(m.Main.MemberPath))
+	if _, err := output.Finalize(localMain, ex.opts.OutDir, rel, ct); err != nil {
+		return err
+	}
+	ex.warns.Add(report.UnreadableFile, report.SevWarn, m.Main.MemberPath,
+		"unreadable media (possibly My Eyes Only encrypted); copied to unprocessed/ as-is")
+	ex.stats.Skipped.Add(1)
+	return nil
+}
+
+// processGroup merges one multi-snap recording.
+func (ex *executor) processGroup(ctx context.Context, g *group.Group) {
+	if err := ex.doGroup(ctx, g); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		ex.stats.Failed.Add(1)
+		ex.warns.Add(report.MetadataWriteFailed, report.SevError, g.Memories[0].Main.MemberPath,
+			"segment group: %v", err)
+		return
+	}
+	ex.stats.Done.Add(1)
+}
+
+func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
+	unitDir, err := os.MkdirTemp(ex.tempRoot, "g-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(unitDir)
+
+	// Extract and sniff every segment; an unreadable segment demotes the
+	// whole group to individual processing (a partial merge would lie).
+	locals := make([]string, len(g.Memories))
+	for i, m := range g.Memories {
+		p, err := ex.extract(ctx, m.Main, unitDir)
+		if err != nil {
+			return fmt.Errorf("extract segment %d: %w", i+1, err)
+		}
+		kind, err := media.SniffFile(p)
+		if err != nil || kind != media.KindMP4 {
+			ex.warns.Add(report.SegmentGroupUncertain, report.SevWarn, m.Main.MemberPath,
+				"segment unreadable or not a video; group disbanded — segments processed individually")
+			for _, mm := range g.Memories {
+				ex.processSingle(ctx, mm)
+			}
+			return nil
+		}
+		locals[i] = p
+	}
+
+	infos := make([]tools.StreamInfo, len(locals))
+	for i, p := range locals {
+		info, err := tools.Probe(ctx, ex.toolPaths.FFprobe, p)
+		if err != nil {
+			return fmt.Errorf("probe segment %d: %w", i+1, err)
+		}
+		infos[i] = info
+	}
+	uniform := true
+	for i := 1; i < len(infos); i++ {
+		if !infos[0].SameConcatParams(infos[i]) {
+			uniform = false
+			break
+		}
+	}
+
+	anyOverlay := false
+	for _, m := range g.Memories {
+		if m.Overlay != nil {
+			anyOverlay = true
+			break
+		}
+	}
+	burn := ex.opts.burnOverlays() && anyOverlay
+
+	first := g.Memories[0]
+	captureTime := g.CaptureTime()
+	target := ex.target(first)
+
+	// Burned output: every segment re-encoded uniformly (burn where an
+	// overlay exists) so the pieces concat losslessly afterwards.
+	if burn {
+		burnedSegs := make([]string, len(locals))
+		for i, m := range g.Memories {
+			out := filepath.Join(unitDir, fmt.Sprintf("enc-%03d.mp4", i))
+			if m.Overlay != nil {
+				ov, err := ex.extract(ctx, *m.Overlay, unitDir)
+				if err != nil {
+					return fmt.Errorf("extract overlay %d: %w", i+1, err)
+				}
+				if err := tools.BurnOverlay(ctx, ex.toolPaths.FFmpeg, locals[i], ov, out, tools.DefaultEncode()); err != nil {
+					return fmt.Errorf("burn segment %d: %w", i+1, err)
+				}
+			} else {
+				if err := tools.Reencode(ctx, ex.toolPaths.FFmpeg, locals[i], out, tools.DefaultEncode()); err != nil {
+					return fmt.Errorf("re-encode segment %d: %w", i+1, err)
+				}
+			}
+			burnedSegs[i] = out
+		}
+		joined := filepath.Join(unitDir, "joined-burned.mp4")
+		if err := tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, burnedSegs, joined); err != nil {
+			return fmt.Errorf("concat burned segments: %w", err)
+		}
+		if err := ex.writeMeta(ctx, target, joined, true); err != nil {
+			return err
+		}
+		rel := ex.org.Reserve(captureTime, first.Main.UUID, "", "", "mp4")
+		if _, err := output.Finalize(joined, ex.opts.OutDir, rel, captureTime); err != nil {
+			return err
+		}
+		if !ex.opts.keepClean() {
+			return nil
+		}
+	}
+
+	// Clean output (primary when not burning; "-clean" variant otherwise).
+	joined := filepath.Join(unitDir, "joined.mp4")
+	if uniform {
+		err = tools.ConcatCopy(ctx, ex.toolPaths.FFmpeg, locals, joined)
+	} else {
+		ex.warns.Add(report.CodecMismatchReencode, report.SevWarn, first.Main.MemberPath,
+			"segment codec parameters differ; re-encoding to join")
+		err = tools.ConcatReencode(ctx, ex.toolPaths.FFmpeg, locals, joined, tools.DefaultEncode())
+	}
+	if err != nil {
+		return fmt.Errorf("concat: %w", err)
+	}
+	if err := ex.writeMeta(ctx, target, joined, true); err != nil {
+		return err
+	}
+	variant := ""
+	if burn {
+		variant = "clean"
+	}
+	rel := ex.org.Reserve(captureTime, first.Main.UUID, variant, "", "mp4")
+	_, err = output.Finalize(joined, ex.opts.OutDir, rel, captureTime)
+	return err
+}

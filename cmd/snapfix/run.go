@@ -40,7 +40,7 @@ func runCmd() *cobra.Command {
 				fmt.Println("NOTE: degraded matching mode — see warnings; re-select original zips if possible")
 			}
 
-			stats, err := pipeline.Run(ctx, res, mres, opts, &warns)
+			stats, err := pipeline.Run(ctx, res, mres, groups, opts, &warns)
 			if err != nil {
 				return err
 			}
@@ -60,6 +60,10 @@ func runCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.Structure, "folders", "flat", "output folder structure: flat | yyyy | yyyy_mm")
 	cmd.Flags().StringVar(&opts.Pattern, "pattern", "", "filename pattern (tokens: {yyyy}{mm}{dd}{hh}{min}{ss}{uuid8})")
 	cmd.Flags().IntVar(&gapSec, "gap", 10, "multi-snap grouping gap in seconds")
+	cmd.Flags().StringVar(&opts.OverlayMode, "overlays", pipeline.OverlayBurnKeepClean,
+		"overlay handling: burnin_keep_clean | burnin_only | clean_only")
+	cmd.Flags().BoolVar(&opts.MergeSegments, "merge-segments", true, "rejoin chopped multi-snap recordings")
+	cmd.Flags().IntVar(&opts.JPEGQuality, "jpeg-quality", 95, "JPEG quality for composited photos")
 	return cmd
 }
 

@@ -104,7 +104,7 @@ func TestGoldenMetadata(t *testing.T) {
 	}
 
 	outDir := filepath.Join(dir, "out")
-	stats, err := pipeline.Run(context.Background(), scan, mres, pipeline.Options{
+	stats, err := pipeline.Run(context.Background(), scan, mres, nil, pipeline.Options{
 		OutDir: outDir, FallbackTZ: "UTC",
 	}, &warns)
 	if err != nil {

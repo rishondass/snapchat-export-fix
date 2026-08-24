@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/ringsaturn/tzf v1.2.5
 	github.com/spf13/cobra v1.10.2
+	golang.org/x/image v0.45.0
 	golang.org/x/sync v0.22.0
 )
 
