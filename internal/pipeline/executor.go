@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/snapfix/snapfix/internal/group"
 	"github.com/snapfix/snapfix/internal/ingest"
@@ -59,6 +60,9 @@ type Options struct {
 	GPUSessions int `json:"gpuSessions,omitempty"`
 	// EncodeCPUSlots bounds concurrent CPU encodes; 0 = max(1, NumCPU/2).
 	EncodeCPUSlots int `json:"encodeCpuSlots,omitempty"`
+	// MaxTempBytes bounds total scratch space held by in-flight units;
+	// 0 = 20 GiB. Oversized units clamp to the budget and run alone.
+	MaxTempBytes int64 `json:"maxTempBytes,omitempty"`
 }
 
 func (o *Options) defaults() {
@@ -82,6 +86,9 @@ func (o *Options) defaults() {
 	}
 	if o.EncodeCPUSlots <= 0 {
 		o.EncodeCPUSlots = max(1, runtime.NumCPU()/2)
+	}
+	if o.MaxTempBytes <= 0 {
+		o.MaxTempBytes = 20 << 30
 	}
 }
 
@@ -211,7 +218,8 @@ func NewSession(ctx context.Context, scan *ingest.ScanResult, mres *match.Result
 		opts: opts, toolPaths: toolPaths, pool: pool, tz: tz, org: org,
 		srcByID: srcByID, tempRoot: tempRoot,
 		warns: sink, stats: &Stats{},
-		lanes: newEncodeLanes(hw, opts.VideoCompression, opts.GPUSessions, opts.EncodeCPUSlots),
+		lanes:      newEncodeLanes(hw, opts.VideoCompression, opts.GPUSessions, opts.EncodeCPUSlots),
+		tempBudget: semaphore.NewWeighted(opts.MaxTempBytes),
 	}
 	return s, nil
 }
@@ -303,6 +311,26 @@ type executor struct {
 	warns     warnSink
 	stats     *Stats
 	lanes     *encodeLanes
+	// tempBudget bounds total scratch bytes across in-flight units so disk
+	// use stays flat no matter how far planning outruns encoding.
+	tempBudget *semaphore.Weighted
+}
+
+// tempNeed estimates one unit's peak scratch footprint: inputs + burned/
+// compressed intermediates + concat output.
+func tempNeed(u Unit) int64 {
+	return u.Bytes*3 + (64 << 20)
+}
+
+// acquireTemp reserves the unit's scratch budget up front (single
+// acquisition — no hold-and-wait deadlocks). Units larger than the whole
+// budget clamp to it, which serializes them against everything else.
+func (ex *executor) acquireTemp(ctx context.Context, u Unit) (release func(), err error) {
+	need := min(tempNeed(u), ex.opts.MaxTempBytes)
+	if err := ex.tempBudget.Acquire(ctx, need); err != nil {
+		return nil, err
+	}
+	return func() { ex.tempBudget.Release(need) }, nil
 }
 
 // target builds the metadata plan for a memory.

@@ -113,6 +113,12 @@ func (ex *executor) finalizeTo(res *unitOut, tempPath, rel string, m *match.Memo
 
 // ProcessUnit runs one unit to completion and reports its outputs.
 func (ex *executor) ProcessUnit(ctx context.Context, u Unit) (outputs []string, skipped bool, err error) {
+	release, err := ex.acquireTemp(ctx, u)
+	if err != nil {
+		return nil, false, err
+	}
+	defer release()
+
 	res := &unitOut{}
 	switch u.Kind {
 	case UnitGroup:
