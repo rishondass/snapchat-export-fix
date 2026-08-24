@@ -8,6 +8,8 @@ export interface SelectedSource {
   name: string;
   dir: boolean;
   looksLikeExport: boolean;
+  /** True when the file was uploaded through the browser rather than server-browsed. */
+  uploaded?: boolean;
 }
 
 interface Props {

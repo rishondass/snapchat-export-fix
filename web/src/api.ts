@@ -169,6 +169,27 @@ export interface AppConfig {
   authEnabled: boolean;
 }
 
+export interface UploadCreateResult {
+  id: string;
+}
+
+export interface UploadInfo {
+  filename: string;
+  size: number;
+  receivedBytes: number;
+}
+
+export interface UploadCompleteResult {
+  path: string;
+}
+
+export interface UploadChunkResult {
+  /** True when the server accepted the chunk (HTTP 200), false on a 409 offset mismatch. */
+  ok: boolean;
+  /** Total bytes the server holds — on 409, resume by sending the next chunk from here. */
+  receivedBytes: number;
+}
+
 // SSE event payloads from GET /api/jobs/{id}/events
 export interface UnitEvent {
   id: number;
@@ -305,6 +326,55 @@ export const api = {
 
   getOutputTree(id: number): Promise<OutputTree> {
     return request<OutputTree>(`/api/jobs/${id}/output/tree`);
+  },
+
+  /** Registers a resumable upload. Only .zip filenames are accepted (400 otherwise). */
+  createUpload(filename: string, size: number): Promise<UploadCreateResult> {
+    return post<UploadCreateResult>('/api/uploads', { filename, size });
+  },
+
+  getUpload(id: string): Promise<UploadInfo> {
+    return request<UploadInfo>(`/api/uploads/${encodeURIComponent(id)}`);
+  },
+
+  /**
+   * Sends one raw chunk at the given byte offset. Both 200 and 409 carry
+   * {"receivedBytes": N}; a 409 means the offset didn't match what the server
+   * has — resume from N. Any other status throws.
+   */
+  async uploadChunk(id: string, offset: number, chunk: Blob): Promise<UploadChunkResult> {
+    let res: Response;
+    try {
+      res = await fetch(`/api/uploads/${encodeURIComponent(id)}/chunks/${offset}`, {
+        method: 'PUT',
+        body: chunk,
+      });
+    } catch {
+      throw new ApiError('Network error while uploading chunk', 0);
+    }
+    if (res.status === 200 || res.status === 409) {
+      const body = (await res.json()) as { receivedBytes: number };
+      return { ok: res.status === 200, receivedBytes: body.receivedBytes };
+    }
+    let msg = `Chunk upload failed (HTTP ${res.status})`;
+    try {
+      const body: unknown = await res.json();
+      if (
+        body !== null &&
+        typeof body === 'object' &&
+        'error' in body &&
+        typeof (body as { error: unknown }).error === 'string'
+      ) {
+        msg = (body as { error: string }).error;
+      }
+    } catch {
+      // non-JSON body
+    }
+    throw new ApiError(msg, res.status);
+  },
+
+  completeUpload(id: string): Promise<UploadCompleteResult> {
+    return post<UploadCompleteResult>(`/api/uploads/${encodeURIComponent(id)}/complete`);
   },
 };
 

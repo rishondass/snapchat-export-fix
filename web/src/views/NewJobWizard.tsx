@@ -14,6 +14,7 @@ import { useDraftJob, sourcesKeyOf } from '../hooks/useDraftJob';
 import { useEstimate } from '../hooks/useEstimate';
 import { ErrorBanner, Spinner } from '../components/ui';
 import { SelectedSource, SourceBrowser } from './SourceBrowser';
+import { UploadPanel } from './UploadPanel';
 
 interface Props {
   system: SystemInfo | null;
@@ -282,6 +283,8 @@ export function NewJobWizard({ system, onCancel, onOpenJob }: Props) {
   const [opts, setOpts] = useState<WizardOptions>(DEFAULT_OPTIONS);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const [srcTab, setSrcTab] = useState<'browse' | 'upload'>('browse');
+  const [uploadsActive, setUploadsActive] = useState(0);
 
   const { draft, planning, error: planError, createDraft, ensureFinalJob } = useDraftJob();
 
@@ -312,6 +315,10 @@ export function NewJobWizard({ system, onCancel, onOpenJob }: Props) {
         ? prev.filter((s) => s.path !== entry.path)
         : [...prev, entry],
     );
+  };
+
+  const addUploadedSource = (src: SelectedSource) => {
+    setSources((prev) => (prev.some((s) => s.path === src.path) ? prev : [...prev, src]));
   };
 
   const set = <K extends keyof WizardOptions>(key: K, value: WizardOptions[K]) => {
@@ -363,11 +370,38 @@ export function NewJobWizard({ system, onCancel, onOpenJob }: Props) {
       {step === 1 ? (
         <div className="wizard-body">
           <p className="dim">
-            Pick your Snapchat export on the server — the <span className="mono">.zip</span>{' '}
-            files from “Download My Data”, or a folder you already extracted. Large exports are
-            split into several zips; select all of them.
+            Pick your Snapchat export — the <span className="mono">.zip</span> files from
+            “Download My Data”, or a folder you already extracted. Large exports are split into
+            several zips; select all of them.
           </p>
-          <SourceBrowser selected={sources} onToggle={toggleSource} />
+
+          <div className="tabs" role="tablist">
+            <button
+              role="tab"
+              aria-selected={srcTab === 'browse'}
+              className={srcTab === 'browse' ? 'tab tab-active' : 'tab'}
+              onClick={() => setSrcTab('browse')}
+            >
+              Browse server
+            </button>
+            <button
+              role="tab"
+              aria-selected={srcTab === 'upload'}
+              className={srcTab === 'upload' ? 'tab tab-active' : 'tab'}
+              onClick={() => setSrcTab('upload')}
+            >
+              Upload zips{uploadsActive > 0 ? ` (${uploadsActive})` : ''}
+            </button>
+          </div>
+
+          {/* Both panels stay mounted so running uploads and the browse
+              location survive tab switches. */}
+          <div hidden={srcTab !== 'browse'}>
+            <SourceBrowser selected={sources} onToggle={toggleSource} />
+          </div>
+          <div hidden={srcTab !== 'upload'}>
+            <UploadPanel onUploaded={addUploadedSource} onActiveChange={setUploadsActive} />
+          </div>
 
           {sources.length > 0 ? (
             <div className="panel selected-panel">
@@ -382,7 +416,11 @@ export function NewJobWizard({ system, onCancel, onOpenJob }: Props) {
                   <span className="mono selected-path" title={s.path}>
                     {s.path}
                   </span>
-                  {s.looksLikeExport ? <span className="chip chip-export">Snapchat export</span> : null}
+                  {s.uploaded ? (
+                    <span className="chip chip-export">Uploaded</span>
+                  ) : s.looksLikeExport ? (
+                    <span className="chip chip-export">Snapchat export</span>
+                  ) : null}
                   <button className="btn btn-ghost btn-sm" onClick={() => toggleSource(s)}>
                     Remove
                   </button>
@@ -394,10 +432,14 @@ export function NewJobWizard({ system, onCancel, onOpenJob }: Props) {
           )}
 
           <div className="wizard-nav">
-            <span />
+            <span className="dim small">
+              {uploadsActive > 0
+                ? `Waiting for ${uploadsActive} upload${uploadsActive === 1 ? '' : 's'} to finish…`
+                : ''}
+            </span>
             <button
               className="btn btn-primary"
-              disabled={sources.length === 0}
+              disabled={sources.length === 0 || uploadsActive > 0}
               onClick={() => setStep(2)}
             >
               Next: Options
