@@ -306,14 +306,17 @@ func (s *Store) RetryFailed(jobID int64) (int64, error) {
 	return res.RowsAffected()
 }
 
-// UnitCounts returns per-state unit totals for a job.
+// UnitCounts returns per-state unit totals for a job. Every state key is
+// present (zero-filled) so API consumers can sum without nil checks.
 func (s *Store) UnitCounts(jobID int64) (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT state, COUNT(*) FROM work_units WHERE job_id = ? GROUP BY state`, jobID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[string]int)
+	out := map[string]int{
+		UnitPending: 0, UnitRunning: 0, UnitDone: 0, UnitFailed: 0, UnitSkipped: 0,
+	}
 	for rows.Next() {
 		var state string
 		var n int

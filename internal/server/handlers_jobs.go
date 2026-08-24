@@ -70,7 +70,12 @@ type jobView struct {
 }
 
 func (s *Server) jobView(j *store.Job) jobView {
-	v := jobView{Job: j, Counts: map[string]int{}, WarningCounts: map[string]int{}}
+	v := jobView{
+		Job:    j,
+		Counts: map[string]int{},
+		// Zero-filled so clients can sum keys without nil checks.
+		WarningCounts: map[string]int{"info": 0, "warn": 0, "error": 0},
+	}
 	if counts, err := s.st.UnitCounts(j.ID); err == nil {
 		v.Counts = counts
 	}

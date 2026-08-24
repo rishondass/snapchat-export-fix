@@ -8,17 +8,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/snapfix/snapfix/internal/config"
 	"github.com/snapfix/snapfix/internal/export"
 	"github.com/snapfix/snapfix/internal/fixture"
 	"github.com/snapfix/snapfix/internal/group"
 	"github.com/snapfix/snapfix/internal/ingest"
 	"github.com/snapfix/snapfix/internal/match"
 	"github.com/snapfix/snapfix/internal/report"
+	"github.com/snapfix/snapfix/internal/tools"
 )
 
 var version = "dev"
@@ -74,6 +77,11 @@ func scanCmd() *cobra.Command {
 func runDemo() error {
 	dir := "demo-export"
 	spec := fixture.Spec{SplitZips: 2}
+	// With ffmpeg on hand the demo gets real playable clips, so the full
+	// pipeline (probe, concat, burn-in) exercises end to end.
+	if clip, err := makeDemoClip(); err == nil {
+		spec.VideoBytes = clip
+	}
 	base := time.Date(2025, 6, 14, 15, 4, 5, 0, time.UTC)
 	spec.Items = append(spec.Items,
 		fixture.Item{Time: base, Type: export.MediaImage, Lat: 40.7128, Lon: -74.0060, HasGPS: true, Overlay: true},
@@ -89,6 +97,29 @@ func runDemo() error {
 	}
 	fmt.Printf("demo export written: %v\n\n", paths)
 	return runScan(nil, paths, group.DefaultGap, "")
+}
+
+// makeDemoClip encodes a half-second test video when ffmpeg is available.
+func makeDemoClip() ([]byte, error) {
+	ffmpeg := tools.Find(tools.FFmpeg, config.Load().ToolsDir())
+	if ffmpeg == "" {
+		return nil, fmt.Errorf("ffmpeg not found")
+	}
+	tmp, err := os.CreateTemp("", "snapfix-demo-*.mp4")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	defer os.Remove(tmpPath)
+	cmd := exec.Command(ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc=duration=0.5:size=320x240:rate=30",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+		"-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", tmpPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("%v: %s", err, out)
+	}
+	return os.ReadFile(tmpPath)
 }
 
 type scanReport struct {
