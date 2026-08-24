@@ -90,6 +90,15 @@ func (o *Organizer) Reserve(t time.Time, uuid, variant, subdir, ext string) stri
 	return candidate
 }
 
+// MarkUsed registers an already-existing relative path (outputs from a
+// previous run of a resumed job) so Reserve never hands the same name out
+// again and overwrites finished work.
+func (o *Organizer) MarkUsed(rel string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.used[rel] = true
+}
+
 func first8(s string) string {
 	if len(s) <= 8 {
 		return s

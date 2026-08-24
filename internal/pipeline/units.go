@@ -2,10 +2,13 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 
 	"github.com/snapfix/snapfix/internal/group"
 	"github.com/snapfix/snapfix/internal/match"
@@ -16,20 +19,111 @@ import (
 	"github.com/snapfix/snapfix/internal/tools"
 )
 
-// processSingle handles one standalone memory.
-func (ex *executor) processSingle(ctx context.Context, m *match.Memory) {
-	if err := ex.doSingle(ctx, m); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		ex.stats.Failed.Add(1)
-		ex.warns.Add(report.MetadataWriteFailed, report.SevError, m.Main.MemberPath, "%v", err)
-		return
-	}
-	ex.stats.Done.Add(1)
+// Unit kinds.
+const (
+	UnitSingle = "single"
+	UnitGroup  = "group"
+)
+
+// Unit is one independently processable work item: a standalone memory or a
+// whole multi-snap segment group.
+type Unit struct {
+	// Key is deterministic and content-derived, so a resumed job's units
+	// line up with previously stored states.
+	Key     string
+	Kind    string
+	Subject string
+	Bytes   int64 // total input size (temp budgeting / progress)
+
+	mem *match.Memory
+	grp *group.Group
 }
 
-func (ex *executor) doSingle(ctx context.Context, m *match.Memory) error {
+// BuildUnits converts match+group results into the unit list. Group members
+// are absorbed into their group's unit when merging is on.
+func BuildUnits(mres *match.Result, groups []*group.Group, mergeSegments bool) []Unit {
+	grouped := make(map[*match.Memory]bool)
+	var units []Unit
+	if mergeSegments {
+		for _, g := range groups {
+			var members []string
+			var bytes int64
+			for _, m := range g.Memories {
+				grouped[m] = true
+				members = append(members, m.Main.MemberPath)
+				bytes += m.Main.Size
+				if m.Overlay != nil {
+					bytes += m.Overlay.Size
+				}
+			}
+			units = append(units, Unit{
+				Key:     unitKey(UnitGroup, members),
+				Kind:    UnitGroup,
+				Subject: g.Memories[0].Main.MemberPath,
+				Bytes:   bytes,
+				grp:     g,
+			})
+		}
+	}
+	for _, m := range mres.Memories {
+		if grouped[m] {
+			continue
+		}
+		bytes := m.Main.Size
+		if m.Overlay != nil {
+			bytes += m.Overlay.Size
+		}
+		units = append(units, Unit{
+			Key:     unitKey(UnitSingle, []string{m.Main.MemberPath}),
+			Kind:    UnitSingle,
+			Subject: m.Main.MemberPath,
+			Bytes:   bytes,
+			mem:     m,
+		})
+	}
+	return units
+}
+
+func unitKey(kind string, members []string) string {
+	sorted := append([]string{}, members...)
+	sort.Strings(sorted)
+	h := sha256.New()
+	h.Write([]byte(kind))
+	for _, m := range sorted {
+		h.Write([]byte{0})
+		h.Write([]byte(m))
+	}
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+// unitOut accumulates one unit's results.
+type unitOut struct {
+	outputs []string // relative output paths
+	skipped bool     // delivered unprocessed (unreadable input)
+}
+
+// finalizeTo moves tempPath under OutDir at rel and records the output.
+func (ex *executor) finalizeTo(res *unitOut, tempPath, rel string, m *match.Memory) error {
+	if _, err := output.Finalize(tempPath, ex.opts.OutDir, rel, m.CaptureTime()); err != nil {
+		return err
+	}
+	res.outputs = append(res.outputs, rel)
+	return nil
+}
+
+// ProcessUnit runs one unit to completion and reports its outputs.
+func (ex *executor) ProcessUnit(ctx context.Context, u Unit) (outputs []string, skipped bool, err error) {
+	res := &unitOut{}
+	switch u.Kind {
+	case UnitGroup:
+		err = ex.doGroup(ctx, u.grp, res)
+	default:
+		err = ex.doSingle(ctx, u.mem, res)
+	}
+	return res.outputs, res.skipped, err
+}
+
+func (ex *executor) doSingle(ctx context.Context, m *match.Memory, res *unitOut) error {
 	unitDir, err := os.MkdirTemp(ex.tempRoot, "u-")
 	if err != nil {
 		return err
@@ -46,7 +140,7 @@ func (ex *executor) doSingle(ctx context.Context, m *match.Memory) error {
 	}
 	captureTime := m.CaptureTime()
 	if !media.Readable(kind) {
-		return ex.deliverUnprocessed(m, localMain)
+		return ex.deliverUnprocessed(m, localMain, res)
 	}
 
 	target := ex.target(m)
@@ -57,13 +151,13 @@ func (ex *executor) doSingle(ctx context.Context, m *match.Memory) error {
 	}
 
 	burn := ex.opts.burnOverlays() && m.Overlay != nil
-	var burnedPath string
-	var burnedExt string
+	var burnedPath, burnedExt string
 	if burn {
 		burnedPath, burnedExt, err = ex.burnSingle(ctx, m, localMain, isVideo, unitDir)
 		if err != nil {
-			// Burn failures should not cost the user the media: fall back to
-			// the clean file with a warning.
+			if ctx.Err() != nil {
+				return err
+			}
 			ex.warns.Add(report.MetadataWriteFailed, report.SevWarn, m.Main.MemberPath,
 				"overlay burn-in failed (%v); delivering clean copy only", err)
 			burn = false
@@ -75,20 +169,20 @@ func (ex *executor) doSingle(ctx context.Context, m *match.Memory) error {
 			return err
 		}
 		rel := ex.org.Reserve(captureTime, m.Main.UUID, "", subdir, burnedExt)
-		if _, err := output.Finalize(burnedPath, ex.opts.OutDir, rel, captureTime); err != nil {
+		if err := ex.finalizeTo(res, burnedPath, rel, m); err != nil {
 			return err
 		}
 		if !ex.opts.keepClean() {
 			return nil
 		}
-		return ex.deliverClean(ctx, m, localMain, isVideo, unitDir, "clean", subdir)
+		return ex.deliverClean(ctx, m, localMain, isVideo, unitDir, "clean", subdir, res)
 	}
-	return ex.deliverClean(ctx, m, localMain, isVideo, unitDir, "", subdir)
+	return ex.deliverClean(ctx, m, localMain, isVideo, unitDir, "", subdir, res)
 }
 
 // deliverClean ships the overlay-free copy, applying the compression slider
 // (lossless keeps original bytes; other levels re-encode).
-func (ex *executor) deliverClean(ctx context.Context, m *match.Memory, localMain string, isVideo bool, unitDir, variant, subdir string) error {
+func (ex *executor) deliverClean(ctx context.Context, m *match.Memory, localMain string, isVideo bool, unitDir, variant, subdir string, res *unitOut) error {
 	captureTime := m.CaptureTime()
 	target := ex.target(m)
 	outPath := localMain
@@ -116,8 +210,7 @@ func (ex *executor) deliverClean(ctx context.Context, m *match.Memory, localMain
 		return err
 	}
 	rel := ex.org.Reserve(captureTime, m.Main.UUID, variant, subdir, ext)
-	_, err := output.Finalize(outPath, ex.opts.OutDir, rel, captureTime)
-	return err
+	return ex.finalizeTo(res, outPath, rel, m)
 }
 
 // burnSingle composites the overlay onto one photo or video, returning the
@@ -142,11 +235,11 @@ func (ex *executor) burnSingle(ctx context.Context, m *match.Memory, localMain s
 		ext = "png"
 	}
 	out := filepath.Join(unitDir, "burned."+ext)
-	res, err := media.CompositeImage(localMain, localOverlay, out, plan.JPEGQuality(ex.opts.ImageCompression))
+	cres, err := media.CompositeImage(localMain, localOverlay, out, plan.JPEGQuality(ex.opts.ImageCompression))
 	if err != nil {
 		return "", "", err
 	}
-	if res.Resized {
+	if cres.Resized {
 		ex.warns.Add(report.OverlayDimMismatch, report.SevInfo, m.Main.MemberPath,
 			"overlay dimensions differed from the photo; overlay was scaled to fit")
 	}
@@ -154,33 +247,18 @@ func (ex *executor) burnSingle(ctx context.Context, m *match.Memory, localMain s
 }
 
 // deliverUnprocessed ships an unreadable (suspected encrypted) file as-is.
-func (ex *executor) deliverUnprocessed(m *match.Memory, localMain string) error {
-	ct := m.CaptureTime()
+func (ex *executor) deliverUnprocessed(m *match.Memory, localMain string, res *unitOut) error {
 	rel := path.Join("unprocessed", path.Base(m.Main.MemberPath))
-	if _, err := output.Finalize(localMain, ex.opts.OutDir, rel, ct); err != nil {
+	if err := ex.finalizeTo(res, localMain, rel, m); err != nil {
 		return err
 	}
 	ex.warns.Add(report.UnreadableFile, report.SevWarn, m.Main.MemberPath,
 		"unreadable media (possibly My Eyes Only encrypted); copied to unprocessed/ as-is")
-	ex.stats.Skipped.Add(1)
+	res.skipped = true
 	return nil
 }
 
-// processGroup merges one multi-snap recording.
-func (ex *executor) processGroup(ctx context.Context, g *group.Group) {
-	if err := ex.doGroup(ctx, g); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		ex.stats.Failed.Add(1)
-		ex.warns.Add(report.MetadataWriteFailed, report.SevError, g.Memories[0].Main.MemberPath,
-			"segment group: %v", err)
-		return
-	}
-	ex.stats.Done.Add(1)
-}
-
-func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
+func (ex *executor) doGroup(ctx context.Context, g *group.Group, res *unitOut) error {
 	unitDir, err := os.MkdirTemp(ex.tempRoot, "g-")
 	if err != nil {
 		return err
@@ -200,7 +278,12 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 			ex.warns.Add(report.SegmentGroupUncertain, report.SevWarn, m.Main.MemberPath,
 				"segment unreadable or not a video; group disbanded — segments processed individually")
 			for _, mm := range g.Memories {
-				ex.processSingle(ctx, mm)
+				sub := &unitOut{}
+				if err := ex.doSingle(ctx, mm, sub); err != nil {
+					ex.warns.Add(report.MetadataWriteFailed, report.SevError, mm.Main.MemberPath, "%v", err)
+					continue
+				}
+				res.outputs = append(res.outputs, sub.outputs...)
 			}
 			return nil
 		}
@@ -273,7 +356,7 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 			return err
 		}
 		rel := ex.org.Reserve(captureTime, first.Main.UUID, "", "", "mp4")
-		if _, err := output.Finalize(joined, ex.opts.OutDir, rel, captureTime); err != nil {
+		if err := ex.finalizeTo(res, joined, rel, first); err != nil {
 			return err
 		}
 		if !ex.opts.keepClean() {
@@ -322,6 +405,5 @@ func (ex *executor) doGroup(ctx context.Context, g *group.Group) error {
 		variant = "clean"
 	}
 	rel := ex.org.Reserve(captureTime, first.Main.UUID, variant, "", "mp4")
-	_, err = output.Finalize(joined, ex.opts.OutDir, rel, captureTime)
-	return err
+	return ex.finalizeTo(res, joined, rel, first)
 }

@@ -37,7 +37,7 @@ func (l *encodeLanes) gpuSpec() tools.EncodeSpec { return plan.VideoEncodeFor(l.
 // on the GPU lane and, if that fails, once more on the CPU lane (the
 // fallback that turns GPU flakiness into a throughput problem instead of a
 // correctness problem).
-func (l *encodeLanes) encode(ctx context.Context, warns *safeCollector, subject string, fn func(spec tools.EncodeSpec) error) error {
+func (l *encodeLanes) encode(ctx context.Context, warns warnSink, subject string, fn func(spec tools.EncodeSpec) error) error {
 	if l.gpu == nil {
 		return l.runCPU(ctx, fn)
 	}
@@ -58,7 +58,7 @@ func (l *encodeLanes) encode(ctx context.Context, warns *safeCollector, subject 
 	}
 }
 
-func (l *encodeLanes) runGPUWithFallback(ctx context.Context, warns *safeCollector, subject string, fn func(spec tools.EncodeSpec) error) error {
+func (l *encodeLanes) runGPUWithFallback(ctx context.Context, warns warnSink, subject string, fn func(spec tools.EncodeSpec) error) error {
 	err := func() error {
 		defer func() { <-l.gpu }()
 		return fn(l.gpuSpec())

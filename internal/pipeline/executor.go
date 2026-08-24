@@ -36,28 +36,29 @@ const (
 
 // Options configures one run.
 type Options struct {
-	OutDir      string
-	TempDir     string // "" = OS temp
-	FallbackTZ  string // IANA name for memories without GPS
-	Workers     int    // 0 = min(16, 2×NumCPU)
-	ExifWorkers int    // 0 = 3
-	Structure   string // output.Structure*
-	Pattern     string // filename pattern
+	OutDir      string `json:"outDir"`
+	TempDir     string `json:"tempDir,omitempty"`     // "" = OS temp
+	FallbackTZ  string `json:"fallbackTz,omitempty"`  // IANA name for memories without GPS
+	Workers     int    `json:"workers,omitempty"`     // 0 = min(16, 2×NumCPU)
+	ExifWorkers int    `json:"exifWorkers,omitempty"` // 0 = 3
+	Structure   string `json:"folderStructure,omitempty"`
+	Pattern     string `json:"filenamePattern,omitempty"`
 
-	OverlayMode   string // Overlay* constants; default burnin_keep_clean
-	MergeSegments bool
+	OverlayMode   string `json:"overlayMode,omitempty"` // Overlay* constants
+	MergeSegments bool   `json:"mergeSegments"`
+	GapSeconds    int    `json:"gapSeconds,omitempty"` // multi-snap window; 0 = 10
 
 	// Compression sliders (plan.Lossless when unset).
-	VideoCompression plan.Level
-	ImageCompression plan.Level
+	VideoCompression plan.Level `json:"videoCompression,omitempty"`
+	ImageCompression plan.Level `json:"imageCompression,omitempty"`
 
 	// HWAccel: "auto" (default) probes for a working GPU encoder, "none"
 	// forces CPU, or a vendor name (nvenc|qsv|vaapi|amf|videotoolbox).
-	HWAccel string
+	HWAccel string `json:"hwaccel,omitempty"`
 	// GPUSessions bounds concurrent GPU encodes; 0 = vendor default.
-	GPUSessions int
+	GPUSessions int `json:"gpuSessions,omitempty"`
 	// EncodeCPUSlots bounds concurrent CPU encodes; 0 = max(1, NumCPU/2).
-	EncodeCPUSlots int
+	EncodeCPUSlots int `json:"encodeCpuSlots,omitempty"`
 }
 
 func (o *Options) defaults() {
@@ -94,6 +95,15 @@ type Stats struct {
 	Skipped atomic.Int64
 }
 
+// warnSink receives warnings from worker goroutines; implementations must
+// be safe for concurrent use.
+type warnSink interface {
+	Add(code report.Code, sev report.Severity, subject, format string, args ...any)
+}
+
+// WarnSink is the exported alias for engine implementations.
+type WarnSink = warnSink
+
 // safeCollector makes report.Collector usable from worker goroutines.
 type safeCollector struct {
 	mu sync.Mutex
@@ -106,9 +116,18 @@ func (s *safeCollector) Add(code report.Code, sev report.Severity, subject, form
 	s.c.Add(code, sev, subject, format, args...)
 }
 
-// Run processes all memories and segment groups. Warnings append to warns;
-// per-unit failures do not abort the run.
-func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, groups []*group.Group, opts Options, warns *report.Collector) (*Stats, error) {
+// Session is a fully initialized processing context: tools detected, pools
+// warmed, GPU probed, temp space allocated. It processes Units.
+type Session struct {
+	ex      *executor
+	cleanup []func()
+	// HW describes the probed hardware encoder, nil when CPU-only.
+	HW *tools.HWAccel
+}
+
+// NewSession validates options and prepares everything needed to process
+// units. Call Close when done.
+func NewSession(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, groups []*group.Group, opts Options, sink WarnSink) (*Session, error) {
 	opts.defaults()
 	switch opts.OverlayMode {
 	case OverlayBurnKeepClean, OverlayBurnOnly, OverlayCleanOnly:
@@ -120,10 +139,7 @@ func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, group
 	if toolPaths.ExifTool == "" {
 		return nil, fmt.Errorf("exiftool not found — %s", tools.InstallHint(tools.ExifTool))
 	}
-	needsFFmpeg := false
-	if opts.MergeSegments && len(groups) > 0 {
-		needsFFmpeg = true
-	}
+	needsFFmpeg := opts.MergeSegments && len(groups) > 0
 	for _, m := range mres.Memories {
 		if m.IsVideo() && (plan.ForcesVideoReencode(opts.VideoCompression) ||
 			(opts.burnOverlays() && m.Overlay != nil)) {
@@ -132,41 +148,42 @@ func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, group
 		}
 	}
 	if needsFFmpeg && (toolPaths.FFmpeg == "" || toolPaths.FFprobe == "") {
-		return nil, fmt.Errorf("ffmpeg/ffprobe required for segment merging and video overlays — %s", tools.InstallHint(tools.FFmpeg))
+		return nil, fmt.Errorf("ffmpeg/ffprobe required for segment merging, video overlays, and compression — %s", tools.InstallHint(tools.FFmpeg))
+	}
+
+	s := &Session{}
+	fail := func(err error) (*Session, error) {
+		s.Close()
+		return nil, err
 	}
 
 	pool, err := tools.NewExifPool(toolPaths.ExifTool, opts.ExifWorkers)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
-	defer pool.Close()
+	s.cleanup = append(s.cleanup, pool.Close)
 	if v, err := pool.Version(ctx); err != nil {
-		return nil, fmt.Errorf("exiftool health check failed: %w", err)
+		return fail(fmt.Errorf("exiftool health check failed: %w", err))
 	} else {
 		slog.Info("exiftool ready", "version", v, "workers", opts.ExifWorkers)
 	}
 
 	tz, err := meta.NewTZResolver(opts.FallbackTZ)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	org, err := output.NewOrganizer(opts.Structure, opts.Pattern)
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
-		return nil, err
+		return fail(err)
 	}
 	tempRoot, err := os.MkdirTemp(opts.TempDir, "snapfix-")
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
-	defer os.RemoveAll(tempRoot)
-
-	srcByID := make(map[string]ingest.Source, len(scan.Sources))
-	for _, s := range scan.Sources {
-		srcByID[s.ID()] = s
-	}
+	s.cleanup = append(s.cleanup, func() { os.RemoveAll(tempRoot) })
 
 	var hw *tools.HWAccel
 	if needsFFmpeg && opts.HWAccel != "none" {
@@ -177,66 +194,95 @@ func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, group
 		hw = tools.ProbeHWAccel(ctx, toolPaths.FFmpeg, prefer)
 		if hw == nil {
 			if prefer != "" {
-				warns.Add(report.HWAccelFallback, report.SevWarn, string(prefer),
+				sink.Add(report.HWAccelFallback, report.SevWarn, string(prefer),
 					"requested hardware encoder unavailable; using CPU")
 			}
 			slog.Info("encoding on CPU (no working hardware encoder)")
 		}
 	}
+	s.HW = hw
 
-	stats := &Stats{}
-	ex := &executor{
+	srcByID := make(map[string]ingest.Source, len(scan.Sources))
+	for _, src := range scan.Sources {
+		srcByID[src.ID()] = src
+	}
+
+	s.ex = &executor{
 		opts: opts, toolPaths: toolPaths, pool: pool, tz: tz, org: org,
 		srcByID: srcByID, tempRoot: tempRoot,
-		warns: &safeCollector{c: warns}, stats: stats,
+		warns: sink, stats: &Stats{},
 		lanes: newEncodeLanes(hw, opts.VideoCompression, opts.GPUSessions, opts.EncodeCPUSlots),
 	}
+	return s, nil
+}
 
-	// Group members are processed inside their group unit, not as singles.
-	grouped := make(map[*match.Memory]bool)
-	var groupUnits []*group.Group
-	if opts.MergeSegments {
-		for _, g := range groups {
-			groupUnits = append(groupUnits, g)
-			for _, m := range g.Memories {
-				grouped[m] = true
-			}
-		}
+// Close releases pools and temp space.
+func (s *Session) Close() {
+	for i := len(s.cleanup) - 1; i >= 0; i-- {
+		s.cleanup[i]()
 	}
+	s.cleanup = nil
+}
 
-	totalUnits := len(mres.Memories) - len(grouped) + len(groupUnits)
+// Process runs one unit.
+func (s *Session) Process(ctx context.Context, u Unit) (outputs []string, skipped bool, err error) {
+	return s.ex.ProcessUnit(ctx, u)
+}
+
+// SeedUsedOutputs marks output paths already produced by earlier runs so
+// resumed jobs cannot reuse (and overwrite) those names.
+func (s *Session) SeedUsedOutputs(rels []string) {
+	for _, r := range rels {
+		s.ex.org.MarkUsed(r)
+	}
+}
+
+// Stats exposes the session's counters (CLI use).
+func (s *Session) Stats() *Stats { return s.ex.stats }
+
+// Workers returns the effective worker count after defaulting.
+func (s *Session) Workers() int { return s.ex.opts.Workers }
+
+// Run processes all memories and segment groups in one blocking call (the
+// CLI path; the server drives Sessions unit-by-unit through the store).
+func Run(ctx context.Context, scan *ingest.ScanResult, mres *match.Result, groups []*group.Group, opts Options, warns *report.Collector) (*Stats, error) {
+	sink := &safeCollector{c: warns}
+	if !opts.MergeSegments {
+		groups = nil
+	}
+	sess, err := NewSession(ctx, scan, mres, groups, opts, sink)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.Close()
+
+	units := BuildUnits(mres, groups, true)
+	stats := sess.ex.stats
+
 	var progressCount atomic.Int64
-	tick := func() {
-		n := progressCount.Add(1)
-		if n%200 == 0 || n == int64(totalUnits) {
-			slog.Info("progress", "done", n, "total", totalUnits)
-		}
-	}
-
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(opts.Workers)
-	for _, m := range mres.Memories {
-		if grouped[m] {
-			continue
-		}
-		m := m
+	g.SetLimit(sess.ex.opts.Workers)
+	for _, u := range units {
+		u := u
 		g.Go(func() error {
 			if err := gctx.Err(); err != nil {
 				return err
 			}
-			ex.processSingle(gctx, m)
-			tick()
-			return nil
-		})
-	}
-	for _, gu := range groupUnits {
-		gu := gu
-		g.Go(func() error {
-			if err := gctx.Err(); err != nil {
-				return err
+			_, skipped, err := sess.Process(gctx, u)
+			switch {
+			case err != nil && gctx.Err() != nil:
+			case err != nil:
+				stats.Failed.Add(1)
+				sink.Add(report.MetadataWriteFailed, report.SevError, u.Subject, "%v", err)
+			case skipped:
+				stats.Skipped.Add(1)
+			default:
+				stats.Done.Add(1)
 			}
-			ex.processGroup(gctx, gu)
-			tick()
+			n := progressCount.Add(1)
+			if n%200 == 0 || n == int64(len(units)) {
+				slog.Info("progress", "done", n, "total", len(units))
+			}
 			return nil
 		})
 	}
@@ -254,7 +300,7 @@ type executor struct {
 	org       *output.Organizer
 	srcByID   map[string]ingest.Source
 	tempRoot  string
-	warns     *safeCollector
+	warns     warnSink
 	stats     *Stats
 	lanes     *encodeLanes
 }
