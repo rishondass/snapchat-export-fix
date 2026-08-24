@@ -155,15 +155,21 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"path": abs, "entries": out})
 }
 
-// inJail reports whether abs lives under the input root (or equals it).
+// inJail reports whether abs lives under an allowed source root: the
+// configured input directory or the app's own uploads directory.
 func (s *Server) inJail(abs string) bool {
-	root, err := filepath.Abs(s.cfg.InputDir)
-	if err != nil {
-		return false
+	for _, root := range []string{s.cfg.InputDir, s.uploadsRoot()} {
+		rootAbs, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(rootAbs, abs)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)) {
+			return true
+		}
 	}
-	rel, err := filepath.Rel(root, abs)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
+	return false
 }

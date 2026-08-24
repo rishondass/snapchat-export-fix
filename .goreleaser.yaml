@@ -1,0 +1,29 @@
+version: 2
+
+project_name: snapfix
+
+builds:
+  - main: ./cmd/snapfix
+    env:
+      - CGO_ENABLED=0
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos: [linux, windows, darwin]
+    goarch: [amd64, arm64]
+    # The frontend must be built into web/dist before goreleaser runs
+    # (release.yml handles that); go:embed picks it up automatically.
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: [LICENSE, README.md]
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:", "^ci:"]

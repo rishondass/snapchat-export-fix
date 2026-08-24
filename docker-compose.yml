@@ -1,0 +1,25 @@
+services:
+  snapfix:
+    image: ghcr.io/snapfix/snapfix:latest
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      # Drop your Snapchat export zips into ./input on the host.
+      - ./input:/input
+      - ./output:/output
+      - ./data:/data
+    environment:
+      # Fallback timezone for memories without GPS (IANA name).
+      SNAPFIX_DEFAULT_TZ: "UTC"
+      # Uncomment to require a bearer token on the API/UI:
+      # SNAPFIX_AUTH_TOKEN: "change-me"
+
+    # ---- GPU acceleration (optional; pick ONE block) ----
+    #
+    # NVIDIA (requires nvidia-container-toolkit; works under WSL2 too):
+    # gpus: all
+    #
+    # Intel / AMD via VAAPI:
+    # devices:
+    #   - /dev/dri:/dev/dri

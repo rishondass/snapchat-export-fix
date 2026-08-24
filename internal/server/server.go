@@ -36,6 +36,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("GET /api/sources/browse", s.handleBrowse)
 
+	mux.HandleFunc("POST /api/uploads", s.handleCreateUpload)
+	mux.HandleFunc("PUT /api/uploads/{id}/chunks/{offset}", s.handleUploadChunk)
+	mux.HandleFunc("GET /api/uploads/{id}", s.handleUploadStatus)
+	mux.HandleFunc("POST /api/uploads/{id}/complete", s.handleUploadComplete)
+
 	mux.HandleFunc("POST /api/jobs", s.handleCreateJob)
 	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
 	mux.HandleFunc("GET /api/jobs/{id}", s.handleGetJob)

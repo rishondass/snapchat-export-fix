@@ -7,16 +7,17 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/snapfix/snapfix/internal/config"
 	"github.com/snapfix/snapfix/internal/tools"
 )
 
 func toolsCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "tools",
 		Short: "Show external tool status (exiftool, ffmpeg) and GPU encoder availability",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := contextOf(cmd)
-			p := tools.Detect("")
+			p := tools.Detect(config.Load().ToolsDir())
 
 			show := func(name, path string) {
 				if path == "" {
@@ -41,6 +42,17 @@ func toolsCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "install",
+		Short: "Download missing tools (ffmpeg, exiftool) into snapfix's data directory",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg := config.Load()
+			return tools.ProvisionMissing(contextOf(cmd), cfg.ToolsDir(), func(msg string) {
+				fmt.Println(msg)
+			})
+		},
+	})
+	return cmd
 }
 
 func toolVersion(name, path string) string {
